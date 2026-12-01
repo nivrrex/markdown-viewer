@@ -1,0 +1,148 @@
+--- a/ui/markdown/view.go
++++ b/ui/markdown/view.go
+@@ -123,6 +123,9 @@
+ 
+ 	// Reveal is how Stream shows text as it comes: DefaultReveal when nil.
+ 	Reveal *Reveal
++	// Highlight marks ranges of the source, by byte offset, as search results
++	// are: Current draws the range the user is on, the others as matches.
++	Highlight []Highlight
+ 	// ShareSelection leaves the selection to a Selectable container around
+ 	// the view, as one across a chat's messages, rather than giving the
+ 	// view one of its own. Within another view, as a block Block builds,
+@@ -137,6 +140,13 @@
+ // link's icon, as Options.LinkIcon does: a box Width wide, Height above the baseline and Depth below it, in DIPs,
+ // which Draw paints in r, its box in the window. Draw only paints: it
+ // may run more than once a frame.
++// Highlight is a range of the source to mark, as a search result.
++type Highlight struct {
++	Start, End int
++	// Current is the range the user is on, drawn stronger than the rest.
++	Current bool
++}
++
+ type InlineObject struct {
+ 	Width, Height, Depth float32
+ 	Draw                 func(p *ui.Painter, r ui.Rect)
+@@ -229,6 +239,7 @@
+ 	scrollTo      int
+ 	anchor        string
+ 	anchorVersion uint64
++	highlights    []Highlight
+ 	notes         map[string]int
+ 	sb            spanBuilder
+ 	fade          func(src int) float32
+@@ -385,7 +396,12 @@
+ 			cs.chunks = cs.chunks[:0]
+ 		}
+ 	}
++	if !sameHighlights(st.highlights, st.o.Highlight) {
++		st.highlights = st.o.Highlight
++		clear(st.paras)
++	}
+ 	st.sb.d, st.sb.th = st.doc, &st.th
++	st.sb.highlights = st.highlights
+ }
+ 
+ // forget drops what the view made of its blocks.
+--- a/ui/markdown/spans.go
++++ b/ui/markdown/spans.go
+@@ -1,6 +1,7 @@
+ package markdown
+ 
+ import (
++	"sort"
+ 	"strings"
+ 	"unicode/utf8"
+ 
+@@ -88,6 +89,8 @@
+ 	notes func(label string) int
+ 	// linkIndex is the inline of the link being built.
+ 	linkIndex int
++	// highlights are the source ranges to mark, as search results.
++	highlights []Highlight
+ 	// math makes math within text objects (Options.InlineMath).
+ 	math func(tex string, size float32) (InlineObject, bool)
+ 	// linkIcon makes the objects at the start of links (Options.LinkIcon).
+@@ -257,11 +260,81 @@
+ 		sb.p.fading = sb.p.fading || alpha < 1
+ 	}
+ 	pc := sb.piece(link)
++	if sb.appendHighlighted(pc, sp, text, src, end, exact) {
++		return
++	}
+ 	pc.spans = append(pc.spans, sp)
+ 	sb.p.marks = append(sb.p.marks, runMark{rune: sb.p.runes, src: src, end: end, exact: exact})
+ 	sb.p.runes += utf8.RuneCountInString(text)
+ }
+ 
++// appendHighlighted splits a span at the search highlights that cross it,
++// marking the parts within them. It reports whether it did, which it only
++// does for spans whose text is its source's bytes.
++func (sb *spanBuilder) appendHighlighted(pc *piece, sp ui.Span, text string, src, end int, exact bool) bool {
++	if len(sb.highlights) == 0 || !exact || text == "" || end <= src {
++		return false
++	}
++	i := sort.Search(len(sb.highlights), func(k int) bool { return sb.highlights[k].End > src })
++	if i == len(sb.highlights) || sb.highlights[i].Start >= end {
++		return false
++	}
++	pos := src
++	for ; i < len(sb.highlights); i++ {
++		h := sb.highlights[i]
++		if h.Start >= end {
++			break
++		}
++		if h.Start > pos {
++			sb.appendSeg(pc, sp, text, src, pos, h.Start, false, false)
++			pos = h.Start
++		}
++		if stop := min(h.End, end); stop > pos {
++			// 每处匹配都上底色；Current 的那处再加重一点。
++			sb.appendSeg(pc, sp, text, src, pos, stop, true, h.Current)
++			pos = stop
++		}
++	}
++	if pos < end {
++		sb.appendSeg(pc, sp, text, src, pos, end, false, false)
++	}
++	return true
++}
++
++// appendSeg appends the part of a span's text covering source bytes from to
++// to, marked when on.
++func (sb *spanBuilder) appendSeg(pc *piece, sp ui.Span, text string, src, from, to int, on, current bool) {
++	seg := sp
++	seg.Text = text[from-src : to-src]
++	if on {
++		seg.Background = sb.th.Mark
++		seg.Radius = 2
++		if current {
++			// 当前匹配更醒目：不透明的底色加一条强调色的下划线。
++			seg.Background = sb.th.Mark.Alpha(1)
++			seg.Underline = true
++			seg.DecorationColor = sb.th.Link
++			seg.DecorationThickness = 2
++		}
++	}
++	pc.spans = append(pc.spans, seg)
++	sb.p.marks = append(sb.p.marks, runMark{rune: sb.p.runes, src: from, end: to, exact: true})
++	sb.p.runes += utf8.RuneCountInString(seg.Text)
++}
++
++// sameHighlights reports whether two sets of highlights are the same.
++func sameHighlights(a, b []Highlight) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	for i := range a {
++		if a[i] != b[i] {
++			return false
++		}
++	}
++	return true
++}
++
+ // addText adds the text of inline n, exact when it is its source's
+ // bytes, else aligned with them, as an escape or an entity is.
+ func (sb *spanBuilder) addText(n *parser.Inline, exact bool, s spanStyle, link int) {
